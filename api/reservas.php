@@ -1,149 +1,213 @@
 <?php
 header("Content-Type: application/json; charset=UTF-8");
-header("Access-Control-Allow-Origin: *");
-header("Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS");
-header("Access-Control-Allow-Headers: Content-Type, Authorization");
-
-if ($_SERVER["REQUEST_METHOD"] === "OPTIONS") {
-    http_response_code(200);
-    exit;
-}
 
 require_once __DIR__ . "/../conexion.php";
-if (file_exists(__DIR__ . "/../auth_firebase.php")) {
-    require_once __DIR__ . "/../auth_firebase.php";
-}
 
-function responderJson(int $statusCode, bool $ok, $data = null, ?string $mensaje = null, ?string $error = null): void {
-    http_response_code($statusCode);
+$pdo = getPDO();
+$method = $_SERVER["REQUEST_METHOD"];
+
+const MAX_RESERVAS_ACTIVAS = 3;
+
+/* =========================================================
+ * GET: Listar reservas
+ * - Si llega ?uid_lector=..., filtra por ese lector
+ * - Si no llega uid_lector, devuelve todas
+ * ========================================================= */
+if ($method === "GET") {
+    $uidLector = trim($_GET["uid_lector"] ?? "");
+
+    $sql = "SELECT
+                r.id_reserva,
+                r.uid_lector,
+                r.nombre_lector,
+                r.id_libro,
+                l.titulo AS titulo_libro,
+                r.fecha_reserva,
+                r.estado_reserva
+            FROM reservas r
+            INNER JOIN libros l ON r.id_libro = l.id_libro";
+
+    if ($uidLector !== "") {
+        $sql .= " WHERE r.uid_lector = :uid_lector ORDER BY r.id_reserva DESC";
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute([":uid_lector" => $uidLector]);
+    } else {
+        $sql .= " ORDER BY r.id_reserva DESC";
+        $stmt = $pdo->query($sql);
+    }
+
     echo json_encode([
-        "ok" => $ok,
-        "data" => $data,
-        "mensaje" => $mensaje,
-        "error" => $error
-    ], JSON_UNESCAPED_UNICODE);
+        "ok" => true,
+        "data" => $stmt->fetchAll()
+    ]);
     exit;
 }
 
-function obtenerJsonBody(): array {
-    $raw = file_get_contents("php://input");
-    if (!$raw) {
-        return [];
+/* =========================================================
+ * POST: Registrar nueva reserva
+ * Reglas:
+ * 1. Libro existente
+ * 2. No tener ya una reserva PENDIENTE del mismo libro
+ * 3. Máximo 3 reservas PENDIENTES por lector
+ * ========================================================= */
+if ($method === "POST") {
+    $input = json_decode(file_get_contents("php://input"), true) ?? [];
+    $uidLector = trim($input["uid_lector"] ?? "");
+    $nombreLector = trim($input["nombre_lector"] ?? "");
+    $idLibro = (int)($input["id_libro"] ?? 0);
+
+    if ($uidLector === "" || $nombreLector === "" || $idLibro <= 0) {
+        http_response_code(400);
+        echo json_encode([
+            "ok" => false,
+            "error" => "Faltan campos obligatorios: uid_lector, nombre_lector, id_libro"
+        ]);
+        exit;
     }
-    $decoded = json_decode($raw, true);
-    return is_array($decoded) ? $decoded : [];
-}
 
-// Si tu auth_firebase.php expone una función de validación, descomenta y adapta aquí:
-// if (function_exists("verificarTokenFirebase")) {
-//     verificarTokenFirebase();
-// }
+    try {
+        $stmtLibro = $pdo->prepare(
+            "SELECT id_libro, titulo
+             FROM libros
+             WHERE id_libro = :id_libro"
+        );
+        $stmtLibro->execute([":id_libro" => $idLibro]);
+        $libro = $stmtLibro->fetch();
 
-if (!isset($pdo) || !($pdo instanceof PDO)) {
-    responderJson(500, false, null, null, "Conexión PDO no disponible en conexion.php");
-}
-
-$method = $_SERVER["REQUEST_METHOD"];
-
-try {
-    switch ($method) {
-        case "GET": {
-            $uidLector = isset($_GET["uid_lector"]) ? trim((string)$_GET["uid_lector"]) : "";
-
-            $sql = "SELECT
-                        r.id_reserva,
-                        r.uid_lector,
-                        r.nombre_lector,
-                        r.id_libro,
-                        l.titulo AS titulo_libro,
-                        r.fecha_reserva,
-                        r.estado_reserva
-                    FROM reservas r
-                    LEFT JOIN libros l ON r.id_libro = l.id_libro";
-
-            $params = [];
-            if ($uidLector !== "") {
-                $sql .= " WHERE r.uid_lector = :uid_lector";
-                $params[":uid_lector"] = $uidLector;
-            }
-            $sql .= " ORDER BY r.id_reserva DESC";
-
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute($params);
-            $filas = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-            foreach ($filas as &$fila) {
-                $fila["id_reserva"] = (int)$fila["id_reserva"];
-                $fila["id_libro"] = (int)$fila["id_libro"];
-            }
-
-            responderJson(200, true, $filas, "Reservas obtenidas correctamente", null);
+        if (!$libro) {
+            http_response_code(404);
+            echo json_encode(["ok" => false, "error" => "El libro no existe"]);
+            exit;
         }
 
-        case "POST": {
-            $body = obtenerJsonBody();
-            $uidLector = trim((string)($body["uid_lector"] ?? ""));
-            $nombreLector = trim((string)($body["nombre_lector"] ?? ""));
-            $idLibro = isset($body["id_libro"]) ? (int)$body["id_libro"] : 0;
-
-            if ($uidLector === "" || $nombreLector === "" || $idLibro <= 0) {
-                responderJson(400, false, null, null, "Faltan datos obligatorios: uid_lector, nombre_lector o id_libro");
-            }
-
-            $checkLibro = $pdo->prepare("SELECT id_libro FROM libros WHERE id_libro = :id_libro LIMIT 1");
-            $checkLibro->execute([":id_libro" => $idLibro]);
-            if (!$checkLibro->fetch()) {
-                responderJson(404, false, null, null, "El libro indicado no existe");
-            }
-
-            $stmt = $pdo->prepare(
-                "INSERT INTO reservas (uid_lector, nombre_lector, id_libro, estado_reserva)
-                 VALUES (:uid_lector, :nombre_lector, :id_libro, 'PENDIENTE')"
-            );
-            $stmt->execute([
-                ":uid_lector" => $uidLector,
-                ":nombre_lector" => $nombreLector,
-                ":id_libro" => $idLibro
+        $stmtDup = $pdo->prepare(
+            "SELECT COUNT(*) AS total
+             FROM reservas
+             WHERE uid_lector = :uid_lector
+               AND id_libro = :id_libro
+               AND estado_reserva = 'PENDIENTE'"
+        );
+        $stmtDup->execute([
+            ":uid_lector" => $uidLector,
+            ":id_libro" => $idLibro
+        ]);
+        if ((int)$stmtDup->fetchColumn() > 0) {
+            http_response_code(409);
+            echo json_encode([
+                "ok" => false,
+                "error" => "Ya tienes una reserva pendiente para este libro"
             ]);
-
-            $nuevoId = (int)$pdo->lastInsertId();
-            responderJson(201, true, ["id_reserva" => $nuevoId], "Reserva registrada correctamente", null);
+            exit;
         }
 
-        case "PUT": {
-            $body = obtenerJsonBody();
-            $idReserva = isset($body["id_reserva"]) ? (int)$body["id_reserva"] : 0;
-            $estadoReserva = strtoupper(trim((string)($body["estado_reserva"] ?? "")));
-
-            $estadosPermitidos = ["PENDIENTE", "ATENDIDA", "CANCELADA"];
-            if ($idReserva <= 0 || !in_array($estadoReserva, $estadosPermitidos, true)) {
-                responderJson(400, false, null, null, "Datos inválidos para actualizar reserva (id_reserva o estado_reserva)");
-            }
-
-            $stmt = $pdo->prepare(
-                "UPDATE reservas
-                 SET estado_reserva = :estado_reserva
-                 WHERE id_reserva = :id_reserva"
-            );
-            $stmt->execute([
-                ":estado_reserva" => $estadoReserva,
-                ":id_reserva" => $idReserva
+        $stmtCupo = $pdo->prepare(
+            "SELECT COUNT(*) AS pendientes
+             FROM reservas
+             WHERE uid_lector = :uid_lector
+               AND estado_reserva = 'PENDIENTE'"
+        );
+        $stmtCupo->execute([":uid_lector" => $uidLector]);
+        if ((int)$stmtCupo->fetchColumn() >= MAX_RESERVAS_ACTIVAS) {
+            http_response_code(409);
+            echo json_encode([
+                "ok" => false,
+                "error" => "Has alcanzado el límite máximo de " . MAX_RESERVAS_ACTIVAS . " reservas pendientes"
             ]);
-
-            if ($stmt->rowCount() === 0) {
-                $existe = $pdo->prepare("SELECT id_reserva FROM reservas WHERE id_reserva = :id_reserva LIMIT 1");
-                $existe->execute([":id_reserva" => $idReserva]);
-                if (!$existe->fetch()) {
-                    responderJson(404, false, null, null, "La reserva no existe");
-                }
-            }
-
-            responderJson(200, true, ["id_reserva" => $idReserva, "estado_reserva" => $estadoReserva], "Estado de reserva actualizado", null);
+            exit;
         }
 
-        default:
-            responderJson(405, false, null, null, "Método HTTP no permitido");
+        $stmtInsert = $pdo->prepare(
+            "INSERT INTO reservas (
+                uid_lector, nombre_lector, id_libro, fecha_reserva, estado_reserva
+             ) VALUES (
+                :uid_lector, :nombre_lector, :id_libro, NOW(), 'PENDIENTE'
+             )"
+        );
+        $stmtInsert->execute([
+            ":uid_lector" => $uidLector,
+            ":nombre_lector" => $nombreLector,
+            ":id_libro" => $idLibro
+        ]);
+
+        $idReserva = (int)$pdo->lastInsertId();
+
+        http_response_code(201);
+        echo json_encode([
+            "ok" => true,
+            "id_reserva" => $idReserva,
+            "estado_reserva" => "PENDIENTE",
+            "mensaje" => "Reserva registrada correctamente"
+        ]);
+    } catch (Throwable $e) {
+        http_response_code(500);
+        echo json_encode([
+            "ok" => false,
+            "error" => "Error al registrar la reserva"
+        ]);
     }
-} catch (Throwable $e) {
-    responderJson(500, false, null, null, "Error en servidor: " . $e->getMessage());
+    exit;
 }
+
+/* =========================================================
+ * PUT: Actualizar estado de una reserva
+ * Estados válidos: PENDIENTE, ATENDIDA, CANCELADA
+ * ========================================================= */
+if ($method === "PUT") {
+    $input = json_decode(file_get_contents("php://input"), true) ?? [];
+    $idReserva = (int)($input["id_reserva"] ?? 0);
+    $estadoReserva = strtoupper(trim($input["estado_reserva"] ?? ""));
+
+    $estadosValidos = ["PENDIENTE", "ATENDIDA", "CANCELADA"];
+
+    if ($idReserva <= 0 || !in_array($estadoReserva, $estadosValidos, true)) {
+        http_response_code(400);
+        echo json_encode([
+            "ok" => false,
+            "error" => "Datos inválidos: indique id_reserva y estado_reserva (PENDIENTE, ATENDIDA o CANCELADA)"
+        ]);
+        exit;
+    }
+
+    try {
+        $stmtBuscar = $pdo->prepare(
+            "SELECT id_reserva, estado_reserva
+             FROM reservas
+             WHERE id_reserva = :id_reserva"
+        );
+        $stmtBuscar->execute([":id_reserva" => $idReserva]);
+        $reserva = $stmtBuscar->fetch();
+
+        if (!$reserva) {
+            http_response_code(404);
+            echo json_encode(["ok" => false, "error" => "Reserva no encontrada"]);
+            exit;
+        }
+
+        $stmtUpdate = $pdo->prepare(
+            "UPDATE reservas
+             SET estado_reserva = :estado_reserva
+             WHERE id_reserva = :id_reserva"
+        );
+        $stmtUpdate->execute([
+            ":estado_reserva" => $estadoReserva,
+            ":id_reserva" => $idReserva
+        ]);
+
+        echo json_encode([
+            "ok" => true,
+            "id_reserva" => $idReserva,
+            "estado_reserva" => $estadoReserva,
+            "mensaje" => "Estado de reserva actualizado correctamente"
+        ]);
+    } catch (Throwable $e) {
+        http_response_code(500);
+        echo json_encode([
+            "ok" => false,
+            "error" => "Error al actualizar la reserva"
+        ]);
+    }
+    exit;
+}
+
+http_response_code(405);
+echo json_encode(["ok" => false, "error" => "Método no permitido"]);
